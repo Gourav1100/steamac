@@ -30,7 +30,7 @@ final class PerfStats {
     /// Instruments can export these events independently of the five-second summaries.
     /// The same flush timestamp identifies the producer slot and each subsequent consumer.
     func stage(_ name: StaticString, frame: CFTimeInterval) {
-        os_signpost(.event, log: trace, name: name, signpostID: OSSignpostID(rawValue: frame.bitPattern))
+        os_signpost(.event, log: trace, name: name, signpostID: OSSignpostID(frame.bitPattern))
     }
 
     static let period: TimeInterval = 5
