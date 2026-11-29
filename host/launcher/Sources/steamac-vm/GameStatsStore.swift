@@ -132,15 +132,50 @@ final class GameStatsStore: ObservableObject {
         games.sorted { ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }
     }
 
+    private let writer = DispatchQueue(label: "steamac.game-history", qos: .utility)
+    // Owned by the main queue. A later write supersedes earlier queued snapshots.
+    private var revision: UInt64 = 0
+    private var writing = false
+
     private func save() {
+        revision &+= 1
+        if !writing { startWrite() }
+    }
+
+    private func startWrite() {
+        writing = true
+        let requested = revision
+        let snapshot = File(install: install, asked: asked, games: games)
+        writer.async { [self] in
+            let saved = Self.write(snapshot, path: path)
+            DispatchQueue.main.async { [self] in
+                writing = false
+                if revision != requested {
+                    startWrite()
+                } else if saved {
+                    flush()
+                }
+            }
+        }
+    }
+
+    func persistBeforeShutdown() {
+        // The hypervisor can exit without another turn of the main run loop.
+        let snapshot = File(install: install, asked: asked, games: games)
+        writer.sync { _ = Self.write(snapshot, path: path) }
+    }
+
+    private static func write(_ snapshot: File, path: String) -> Bool {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            try e.encode(File(install: install, asked: asked, games: games)).write(to: URL(fileURLWithPath: path), options: .atomic)
+            try e.encode(snapshot).write(to: URL(fileURLWithPath: path), options: .atomic)
+            return true
         } catch {
             log("game stats: cannot save \(path): \(error)")
+            return false
         }
     }
 
@@ -228,7 +263,7 @@ final class GameStatsStore: ObservableObject {
 
     /// Upload whatever is due, one request at a time (no-op while sharing is off).
     func flush() {
-        guard !busy, LauncherSettings.shared.shareGameStats, let base = GameStatsStore.serviceURL,
+        guard !writing, !busy, LauncherSettings.shared.shareGameStats, let base = GameStatsStore.serviceURL,
               let job = nextJob() else { return }
         busy = true
         retry?.invalidate()

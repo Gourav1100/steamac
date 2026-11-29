@@ -355,7 +355,7 @@ final class GameSessionTracker {
         let previousEvent = progress.onGameEvent
         progress.onGameEvent = { [weak self] e in previousEvent?(e); self?.event(e) }
         let previousShutdown = progress.onShutdown
-        progress.onShutdown = { [weak self] reboot in previousShutdown?(reboot); self?.endAll(.shutdown) }
+        progress.onShutdown = { [weak self] reboot in self?.endAll(.shutdown); self?.store.persistBeforeShutdown(); previousShutdown?(reboot) }
         let previousReady = progress.onReady
         progress.onReady = { [weak self] in previousReady?(); self?.store.flush() }
     }
