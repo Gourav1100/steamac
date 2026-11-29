@@ -31,7 +31,6 @@ final class PerfStats {
     private var flushTimes: [CFTimeInterval] = []
     private var copyMs: [Double] = []
     private var allocAt: CFTimeInterval = 0
-    private var lastFlushAt: CFTimeInterval = 0
     private var shownTimes: [CFTimeInterval] = []
     private var refreshesPerFrame: [Int: Int] = [:]
     private var latencyMs: [Double] = []
@@ -118,17 +117,11 @@ final class PerfStats {
             flushTimes.append(now)
             if allocAt > 0 { copyMs.append((now - allocAt) * 1000) }
             allocAt = 0
-            lastFlushAt = now
         }
     }
 
     // Main thread.
-    /// The flush time of the frame the presenter just took (the latest flush).
-    func frameTaken() -> CFTimeInterval {
-        var t: CFTimeInterval = 0
-        locked { taken += 1; t = lastFlushAt }
-        return t
-    }
+    func frameTaken() { locked { taken += 1 } }
 
     func uploaded(ms: Double) { locked { uploadMs.append(ms) } }
     func waitedForDrawable(ms: Double) { locked { drawableWaitMs.append(ms) } }

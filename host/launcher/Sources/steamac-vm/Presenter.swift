@@ -62,9 +62,10 @@ final class Presenter: DisplaySink {
         os_unfair_lock_unlock(&lock)
         guard let f = scanout.take() else { return }
         let perf = PerfStats.shared
-        let flushedAt = perf?.frameTaken() ?? 0
+        perf?.frameTaken()
+        let flushedAt = f.flushedAt
         let t0 = perf != nil ? CACurrentMediaTime() : 0
-        renderer.upload(f)
+        renderer.upload(f, lease: scanout.lease(f))
         if let perf { perf.uploaded(ms: (CACurrentMediaTime() - t0) * 1000) }
         onStreamFrame?()
         scanout.release(f)
