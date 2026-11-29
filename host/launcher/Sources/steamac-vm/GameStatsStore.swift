@@ -53,6 +53,8 @@ final class GameStatsStore: ObservableObject {
 
     struct StoredSession: Codable, Identifiable, Equatable {
         var report: GameSessionReport
+        /// Local benchmark metadata, excluded from the shared session report.
+        var comparison: String?
         var ended: Date
         var state: SessionState
         var id: String { report.sid }
@@ -202,7 +204,9 @@ final class GameStatsStore: ObservableObject {
             g.totalSessions += 1
             g.totalPlayS += report.playS
             g.lastPlayed = Date()
-            g.sessions.insert(StoredSession(report: report, ended: Date(), state: .pending), at: 0)
+            g.sessions.insert(StoredSession(report: report,
+                                             comparison: ProcessInfo.processInfo.environment["STEAMAC_COMPARISON"].map { String($0.prefix(128)) },
+                                             ended: Date(), state: .pending), at: 0)
             if g.sessions.count > GameStatsStore.sessionsPerGame { g.sessions.removeLast(g.sessions.count - GameStatsStore.sessionsPerGame) }
         }
         flush()

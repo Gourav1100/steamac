@@ -278,7 +278,7 @@ final class Renderer {
                 }
             }
         }
-        FrameMeter.observe(cb, drawable: drawable)
+        if flushedAt > 0 { FrameMeter.observe(cb, drawable: drawable) }
         cb.present(drawable)
         if let lease = displayedLease {
             cb.addCompletedHandler { _ in withExtendedLifetime(lease) {} }
