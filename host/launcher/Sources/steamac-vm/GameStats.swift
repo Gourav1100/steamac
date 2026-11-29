@@ -11,7 +11,7 @@ import os
 ///
 /// GameSessionTracker (VM process, main thread) turns the guest agent's game lifecycle
 /// (`game-start` / `game-mem` / `game-proton` / `game-gfx` / `game-exit`, games.rs), its focus lines
-/// and the guest's scanout flushes (FrameMeter) into one GameSessionReport per game run: how long
+/// and active layer presentation samples (FrameMeter) into one GameSessionReport per game run: how long
 /// it ran and had focus, whether a window ever appeared, frame rate, memory peaks, the graphics
 /// configuration and the Mac's chip and memory. GameStatsStore keeps every report on this Mac
 /// (Settings > Games lists them, with the player's optional rating and a per-game sharing switch) and, only while
@@ -167,8 +167,7 @@ struct GameRatingReport: Encodable {
 
 // MARK: - frame meter
 
-/// Guest scanout flush intervals while a game has focus: 0.25 ms buckets up to 1 s (longer gaps
-/// are loading screens, menus without redraws or pauses and are left out).
+/// Active-layer intervals use 0.25 ms buckets up to one second, with longer gaps counted separately.
 struct FrameHistogram: Equatable {
     static let bucketMs = 0.25
     static let buckets = 4000
@@ -214,6 +213,20 @@ struct FrameHistogram: Equatable {
             if seen >= rank { return (Double(i) + 0.5) * FrameHistogram.bucketMs }
         }
         return (Double(FrameHistogram.buckets) - 0.5) * FrameHistogram.bucketMs
+    }
+
+    static func selfCheck() -> [String] {
+        var run = FrameHistogram()
+        for _ in 0..<99 { run.add(ms: 16.7) }
+        run.add(ms: 60)
+        var gaps = FrameHistogram()
+        gaps.add(ms: 1400)
+        run.merge(gaps)
+        guard run.intervals == 100, run.hitches == 1, run.longStalls == 1,
+              let fps = run.fps, fps.longStalls == 1, fps.p99Ms == 16.6 else {
+            return ["frame histogram: percentile, hitch or long-gap accounting failed"]
+        }
+        return []
     }
 
     var fps: GameSessionReport.FPS? {

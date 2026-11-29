@@ -125,7 +125,12 @@ final class Renderer {
             return
         }
         // Don't overwrite texels a previous command buffer may still be sampling.
-        if !wasDirect { lastCommandBuffer?.waitUntilCompleted() }
+        if !wasDirect, let previous = lastCommandBuffer {
+            let perf = PerfStats.shared
+            perf?.stage("Previous GPU wait", frame: frame.flushedAt)
+            previous.waitUntilCompleted()
+            perf?.stage("Previous GPU ready", frame: frame.flushedAt)
+        }
         let src = b.ptr.advanced(by: rect.y0 * b.stride + rect.x0 * 4)
         texture.replace(region: MTLRegionMake2D(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0),
                         mipmapLevel: 0, withBytes: src, bytesPerRow: b.stride)
@@ -245,6 +250,7 @@ final class Renderer {
     func draw(to layer: CAMetalLayer, flushedAt: CFTimeInterval = 0) {
         let perf = flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
+        perf?.stage("Request drawable", frame: flushedAt)
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
               let drawable = layer.nextDrawable(),
               let cb = queue.makeCommandBuffer() else { return }
@@ -260,7 +266,11 @@ final class Renderer {
         }
         if let perf {
             perf.waitedForDrawable(ms: (CACurrentMediaTime() - t0) * 1000)
-            cb.addCompletedHandler { _ in perf.rendered(flushedAt: flushedAt) }
+            perf.stage("Acquired drawable", frame: flushedAt)
+            cb.addCompletedHandler { done in
+                perf.stage("GPU completion", frame: flushedAt)
+                if done.status == .completed { perf.rendered(flushedAt: flushedAt) }
+            }
         }
         encode(into: drawable.texture, commandBuffer: cb)
         if let capture = captureNextDraw, !layer.framebufferOnly {

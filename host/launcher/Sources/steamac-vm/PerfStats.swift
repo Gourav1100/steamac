@@ -25,6 +25,14 @@ final class PerfStats {
     /// The collector while stats are on (hot paths: one relaxed atomic load when off).
     static var shared: PerfStats? { enabled.load(ordering: .relaxed) ? instance : nil }
 
+    private let trace = OSLog(subsystem: "es.fxgam.steamac", category: "Frame pacing")
+
+    /// Instruments can export these events independently of the five-second summaries.
+    /// The same flush timestamp identifies the producer slot and each subsequent consumer.
+    func stage(_ name: StaticString, frame: CFTimeInterval) {
+        os_signpost(.event, log: trace, name: name, signpostID: OSSignpostID(rawValue: frame.bitPattern))
+    }
+
     static let period: TimeInterval = 5
 
     private var lock = os_unfair_lock()

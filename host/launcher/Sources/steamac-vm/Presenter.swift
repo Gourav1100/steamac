@@ -65,9 +65,12 @@ final class Presenter: DisplaySink {
         perf?.frameTaken()
         let flushedAt = f.flushedAt
         let t0 = perf != nil ? CACurrentMediaTime() : 0
+        perf?.stage("Mailbox take", frame: flushedAt)
         renderer.upload(f, lease: scanout.lease(f))
         if let perf { perf.uploaded(ms: (CACurrentMediaTime() - t0) * 1000) }
+        perf?.stage("Upload complete", frame: flushedAt)
         onStreamFrame?()
+        perf?.stage("Capture submitted", frame: flushedAt)
         scanout.release(f)
         framesShown &+= 1
         view?.redraw(flushedAt: flushedAt)

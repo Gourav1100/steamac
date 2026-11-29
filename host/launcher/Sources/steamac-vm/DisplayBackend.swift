@@ -206,6 +206,7 @@ final class Scanout {
             guard let w = writing, w == Int(frameId) else { return false }
             writing = nil
             flushedAt = CACurrentMediaTime()
+            PerfStats.shared?.stage("Flush published", frame: flushedAt)
             ready = w
             lastPresented = w
             presented &+= 1

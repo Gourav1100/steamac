@@ -185,9 +185,9 @@ The guest agent watches Steam's game scopes (`app-steam-app<appid>-*.scope`, the
 `game <appid> <name>` follows the first `game-start` or focus of an app id per boot. The launcher
 (`GameStats.swift`) makes one report per game run: how long it ran and had focus (not paused, VM
 not suspended), whether a window ever appeared and after how long (a run without one is a failed
-start), frame rate from the guest's scanout-0 flush intervals while the game has focus (average,
-median, 1% low, hitches over 50 ms per minute; gaps over 1 s are left out; libkrun's
-`present_frame`, the same flushes `--perf-stats` reports), peak game / guest memory, the VM
+start), game-layer frame timing while the game has focus (average, median, 1% low, p99 interval,
+hitches over 50 ms per minute, a separate count for gaps over one second and the timing source),
+peak game / guest memory, the VM
 process's peak `phys_footprint` on the Mac, resolution, Proton version, and the end (`exit`,
 `shutdown`, `session`). Each report carries the Mac (model, chip, P and total cores, GPU cores,
 RAM, macOS), the VM (vCPUs, RAM, Vulkan driver, wmtr, refresh rate, SteamOS build) and the
