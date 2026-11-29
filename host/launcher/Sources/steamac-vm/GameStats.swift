@@ -95,10 +95,13 @@ struct GameSessionReport: Codable, Equatable {
         var hitchesPerMin: Double
 
         var timingSource: String?
+        var p50Ms: Double?
+        var p95Ms: Double?
         var p99Ms: Double?
+        var longStallMs: Double?
         var longStalls: Int?
 
-        enum CodingKeys: String, CodingKey { case avg, p50, low1, timingSource = "timing_source", p99Ms = "p99_ms", longStalls = "long_stalls", hitchesPerMin = "hitches_per_min" }
+        enum CodingKeys: String, CodingKey { case avg, p50, low1, timingSource = "timing_source", p50Ms = "p50_ms", p95Ms = "p95_ms", p99Ms = "p99_ms", longStallMs = "long_stall_ms", longStalls = "long_stalls", hitchesPerMin = "hitches_per_min" }
     }
 
     struct Memory: Codable, Equatable {
@@ -181,10 +184,16 @@ struct FrameHistogram: Equatable {
     private(set) var sumMs = 0.0
     private(set) var hitches = 0
 
+    var paths = Set<String>()
     private(set) var longStalls = 0
+    private(set) var longStallMs = 0.0
 
     mutating func add(ms: Double) {
-        if ms.isFinite && ms > 1000 { longStalls += 1; return }
+        if ms.isFinite && ms > 1000 {
+            longStalls += 1
+            longStallMs += ms
+            return
+        }
         guard ms >= 0, ms <= Double(FrameHistogram.buckets) * FrameHistogram.bucketMs else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         counts[min(FrameHistogram.buckets - 1, Int(ms / FrameHistogram.bucketMs))] += 1
@@ -194,7 +203,9 @@ struct FrameHistogram: Equatable {
     }
 
     mutating func merge(_ other: FrameHistogram) {
+        paths.formUnion(other.paths)
         longStalls += other.longStalls
+        longStallMs += other.longStallMs
         guard other.intervals > 0 else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         for i in 0..<FrameHistogram.buckets where other.counts[i] > 0 { counts[i] += other.counts[i] }
@@ -223,7 +234,7 @@ struct FrameHistogram: Equatable {
         gaps.add(ms: 1400)
         run.merge(gaps)
         guard run.intervals == 100, run.hitches == 1, run.longStalls == 1,
-              let fps = run.fps, fps.longStalls == 1, fps.p99Ms == 16.6 else {
+              let fps = run.fps, fps.longStalls == 1, fps.longStallMs == 1400, fps.p99Ms == 16.6 else {
             return ["frame histogram: percentile, hitch or long-gap accounting failed"]
         }
         return []
@@ -234,7 +245,9 @@ struct FrameHistogram: Equatable {
         func r(_ v: Double) -> Double { (v * 10).rounded() / 10 }
         return GameSessionReport.FPS(avg: r(Double(intervals) * 1000 / sumMs), p50: r(1000 / percentile(50)),
                                      low1: r(1000 / percentile(99)), hitchesPerMin: r(Double(hitches) * 60_000 / sumMs),
-                                     timingSource: FrameMeter.sourceName, p99Ms: r(percentile(99)), longStalls: longStalls)
+                                     timingSource: (paths.count == 1 ? paths.first! : "mixed") + "-" + FrameMeter.sourceName,
+                                     p50Ms: r(percentile(50)), p95Ms: r(percentile(95)), p99Ms: r(percentile(99)),
+                                     longStallMs: r(longStallMs), longStalls: longStalls)
     }
 }
 
@@ -248,15 +261,17 @@ final class FrameMeter: NSObject, @unchecked Sendable {
     static var sourceName: String { usePresentation ? "drawable-presented" : "command-completed" }
     private var lock = os_unfair_lock()
     private weak var layer: CAMetalLayer?
+    private var path = "scanout"
     private var generation: UInt64 = 0
     private var histogram = FrameHistogram()
     private var last: CFTimeInterval = 0
 
-    func select(_ newLayer: CAMetalLayer) {
+    func select(_ newLayer: CAMetalLayer, path newPath: String = "scanout") {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard layer !== newLayer else { return }
         layer = newLayer
+        path = newPath
         generation &+= 1
         last = 0
     }
@@ -283,15 +298,18 @@ final class FrameMeter: NSObject, @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard epoch == generation, now > last, Self.active.load(ordering: .relaxed) else { return }
-        if last > 0 { histogram.add(ms: (now - last) * 1000) }
+        if last > 0 {
+            histogram.paths.insert(path)
+            histogram.add(ms: (now - last) * 1000)
+        }
         last = now
     }
 
     /// Main thread: start / stop counting; returns what was counted since the last call (the
     /// interval across a stop and the next start is never counted).
     func set(active on: Bool) -> FrameHistogram {
-        FrameMeter.active.store(on, ordering: .relaxed)
         os_unfair_lock_lock(&lock)
+        FrameMeter.active.store(on, ordering: .relaxed)
         defer { os_unfair_lock_unlock(&lock) }
         generation &+= 1
         let taken = histogram

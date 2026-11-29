@@ -421,7 +421,8 @@ final class VMView: NSView {
             Self.applyGameLayers(visible: gameLayersVisible, in: metalLayer)
             updateStreamLayers()
             Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer, mainAttached: hudAttached)
-            FrameMeter.shared.select(gameLayersVisible ? (activeGameLayer ?? metalLayer) : metalLayer)
+            let selected = gameLayersVisible ? (activeGameLayer ?? metalLayer) : metalLayer
+            FrameMeter.shared.select(selected, path: selected === metalLayer ? "scanout" : "wmtr")
             let tracking = gameLayersVisible && activeGameLayer != nil
             if cursorTracking != tracking {
                 cursorTracking = tracking

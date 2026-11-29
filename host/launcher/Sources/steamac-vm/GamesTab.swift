@@ -237,7 +237,7 @@ private struct GameTimingHistory: View {
             let r = run.report
             guard let scenario = run.comparison, !scenario.isEmpty,
                   let fps = r.fps, fps.p99Ms != nil, let source = fps.timingSource,
-                  let gfx = r.gfx, let size = r.res, let hz = r.vm.hz else { continue }
+                  !source.hasPrefix("mixed-"), let gfx = r.gfx, let size = r.res, let hz = r.vm.hz else { continue }
             let config = [r.mac.chip, r.mac.macos, r.launcher, r.proton ?? "?", r.vm.steamos ?? "?",
                           "\(r.vm.cpus ?? 0) vCPU", "\(r.vm.memMiB ?? 0) MiB", size, "\(hz) Hz",
                           r.vm.driver, gfx, r.env ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")

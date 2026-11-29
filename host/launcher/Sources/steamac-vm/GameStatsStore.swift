@@ -137,6 +137,7 @@ final class GameStatsStore: ObservableObject {
     private let writer = DispatchQueue(label: "steamac.game-history", qos: .utility)
     // Owned by the main queue. A later write supersedes earlier queued snapshots.
     private var revision: UInt64 = 0
+    private var committedRevision: UInt64 = 0
     private var writing = false
 
     private func save() {
@@ -152,10 +153,16 @@ final class GameStatsStore: ObservableObject {
             let saved = Self.write(snapshot, path: path)
             DispatchQueue.main.async { [self] in
                 writing = false
+                if saved { committedRevision = requested }
                 if revision != requested {
                     startWrite()
                 } else if saved {
                     flush()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
+                        guard revision == requested, committedRevision != revision, !writing else { return }
+                        startWrite()
+                    }
                 }
             }
         }
@@ -267,7 +274,7 @@ final class GameStatsStore: ObservableObject {
 
     /// Upload whatever is due, one request at a time (no-op while sharing is off).
     func flush() {
-        guard !writing, !busy, LauncherSettings.shared.shareGameStats, let base = GameStatsStore.serviceURL,
+        guard committedRevision == revision, !writing, !busy, LauncherSettings.shared.shareGameStats, let base = GameStatsStore.serviceURL,
               let job = nextJob() else { return }
         busy = true
         retry?.invalidate()
