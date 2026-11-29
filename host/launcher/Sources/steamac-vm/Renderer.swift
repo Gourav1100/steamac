@@ -265,6 +265,7 @@ final class Renderer {
                 }
             }
         }
+        FrameMeter.observe(cb, drawable: drawable)
         cb.present(drawable)
         cb.commit()
         lastCommandBuffer = cb

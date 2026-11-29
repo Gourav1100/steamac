@@ -330,7 +330,6 @@ final class DisplayBackend {
         guard s.present(frameId: Int32(bitPattern: frameId), rect: damage) else { return KRUN_DISPLAY_ERR_INVALID_PARAM }
         if id == 0 {
             PerfStats.shared?.framePresented()
-            FrameMeter.flushed()
         }
         sink?.framePresented(s)
         return 0

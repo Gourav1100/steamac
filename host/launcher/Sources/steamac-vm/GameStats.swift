@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import Foundation
 import IOKit
 import QuartzCore
@@ -93,7 +94,11 @@ struct GameSessionReport: Codable, Equatable {
         var low1: Double
         var hitchesPerMin: Double
 
-        enum CodingKeys: String, CodingKey { case avg, p50, low1, hitchesPerMin = "hitches_per_min" }
+        var timingSource: String?
+        var p99Ms: Double?
+        var longStalls: Int?
+
+        enum CodingKeys: String, CodingKey { case avg, p50, low1, timingSource = "timing_source", p99Ms = "p99_ms", longStalls = "long_stalls", hitchesPerMin = "hitches_per_min" }
     }
 
     struct Memory: Codable, Equatable {
@@ -177,7 +182,10 @@ struct FrameHistogram: Equatable {
     private(set) var sumMs = 0.0
     private(set) var hitches = 0
 
+    private(set) var longStalls = 0
+
     mutating func add(ms: Double) {
+        if ms.isFinite && ms > 1000 { longStalls += 1; return }
         guard ms >= 0, ms <= Double(FrameHistogram.buckets) * FrameHistogram.bucketMs else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         counts[min(FrameHistogram.buckets - 1, Int(ms / FrameHistogram.bucketMs))] += 1
@@ -187,6 +195,7 @@ struct FrameHistogram: Equatable {
     }
 
     mutating func merge(_ other: FrameHistogram) {
+        longStalls += other.longStalls
         guard other.intervals > 0 else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         for i in 0..<FrameHistogram.buckets where other.counts[i] > 0 { counts[i] += other.counts[i] }
@@ -211,31 +220,58 @@ struct FrameHistogram: Equatable {
         guard intervals >= FrameHistogram.minIntervals, sumMs > 0 else { return nil }
         func r(_ v: Double) -> Double { (v * 10).rounded() / 10 }
         return GameSessionReport.FPS(avg: r(Double(intervals) * 1000 / sumMs), p50: r(1000 / percentile(50)),
-                                     low1: r(1000 / percentile(99)), hitchesPerMin: r(Double(hitches) * 60_000 / sumMs))
+                                     low1: r(1000 / percentile(99)), hitchesPerMin: r(Double(hitches) * 60_000 / sumMs),
+                                     timingSource: FrameMeter.sourceName, p99Ms: r(percentile(99)), longStalls: longStalls)
     }
 }
 
-/// Counts guest flushes of scanout 0 (libkrun present_frame, GPU worker thread) while a game is
-/// active (GameSessionTracker). Off: one relaxed atomic load per flush.
-final class FrameMeter: @unchecked Sendable {
+/// Registered by name so the optional wmtr executor can submit the same observations as the window.
+@objc(SteamacFrameMeter)
+final class FrameMeter: NSObject, @unchecked Sendable {
     static let shared = FrameMeter()
     private static let active = Atomic<Bool>(false)
-
+    // macOS 15 frequently supplies zero for drawable.presentedTime.
+    static let usePresentation = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    static var sourceName: String { usePresentation ? "drawable-presented" : "command-completed" }
     private var lock = os_unfair_lock()
+    private weak var layer: CAMetalLayer?
+    private var generation: UInt64 = 0
     private var histogram = FrameHistogram()
     private var last: CFTimeInterval = 0
 
-    /// GPU worker thread: the guest flushed scanout 0.
-    static func flushed() {
-        guard active.load(ordering: .relaxed) else { return }
-        shared.record(CACurrentMediaTime())
+    func select(_ newLayer: CAMetalLayer) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard layer !== newLayer else { return }
+        layer = newLayer
+        generation &+= 1
+        last = 0
     }
 
-    private func record(_ now: CFTimeInterval) {
+    @objc(observeBuffer:drawable:)
+    static func observe(_ cb: MTLCommandBuffer, drawable: CAMetalDrawable) {
+        guard active.load(ordering: .relaxed) else { return }
+        let meter = shared
+        os_unfair_lock_lock(&meter.lock)
+        let selected = meter.layer === drawable.layer
+        let epoch = meter.generation
+        os_unfair_lock_unlock(&meter.lock)
+        guard selected else { return }
+        if usePresentation {
+            drawable.addPresentedHandler { meter.record($0.presentedTime, epoch: epoch) }
+        } else {
+            cb.addCompletedHandler { done in
+                if done.status == .completed { meter.record(CACurrentMediaTime(), epoch: epoch) }
+            }
+        }
+    }
+
+    private func record(_ now: CFTimeInterval, epoch: UInt64) {
         os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard epoch == generation, now > last, Self.active.load(ordering: .relaxed) else { return }
         if last > 0 { histogram.add(ms: (now - last) * 1000) }
         last = now
-        os_unfair_lock_unlock(&lock)
     }
 
     /// Main thread: start / stop counting; returns what was counted since the last call (the
@@ -244,6 +280,7 @@ final class FrameMeter: @unchecked Sendable {
         FrameMeter.active.store(on, ordering: .relaxed)
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        generation &+= 1
         let taken = histogram
         histogram = FrameHistogram()
         last = 0

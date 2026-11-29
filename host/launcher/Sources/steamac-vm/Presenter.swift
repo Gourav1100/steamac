@@ -65,8 +65,8 @@ final class Presenter: DisplaySink {
         let flushedAt = perf?.frameTaken() ?? 0
         let t0 = perf != nil ? CACurrentMediaTime() : 0
         renderer.upload(f)
-        onStreamFrame?()
         if let perf { perf.uploaded(ms: (CACurrentMediaTime() - t0) * 1000) }
+        onStreamFrame?()
         scanout.release(f)
         framesShown &+= 1
         view?.redraw(flushedAt: flushedAt)
@@ -190,6 +190,7 @@ final class VMView: NSView {
         self.renderer = renderer
         self.contentPixelSize = contentPixelSize
         super.init(frame: frame)
+        FrameMeter.shared.select(metalLayer)
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = Renderer.layerFormat
         metalLayer.framebufferOnly = true
@@ -416,6 +417,7 @@ final class VMView: NSView {
             Self.applyGameLayers(visible: gameLayersVisible, in: metalLayer)
             updateStreamLayers()
             Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer, mainAttached: hudAttached)
+            FrameMeter.shared.select(gameLayersVisible ? (activeGameLayer ?? metalLayer) : metalLayer)
             let tracking = gameLayersVisible && activeGameLayer != nil
             if cursorTracking != tracking {
                 cursorTracking = tracking
