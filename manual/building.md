@@ -28,6 +28,8 @@
 ```
 
 Build parts separately: `./build.sh host`, `./build.sh guest`, or the scripts in the table below.
+If the container VM runs out of memory during compilation, use `JOBS=2 ./build.sh guest`
+to limit parallel jobs in both the kernel and Mesa builds.
 The SteamOS image is downloaded from Valve's servers (a signed RAUC bundle); its signature and
 sha256 are verified.
 
