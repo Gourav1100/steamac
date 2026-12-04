@@ -18,6 +18,7 @@ final class Renderer {
     var captureNextDraw: (([UInt8], Int, Int) -> Void)?
     /// Called once, on the main queue, after a drawable has actually reached the screen.
     var onFirstOnScreen: (() -> Void)?
+    private var displayedLease: Scanout.Lease?
     private var textureGeneration = -1
     private var lastCommandBuffer: MTLCommandBuffer?
     static let layerFormat: MTLPixelFormat = .bgra8Unorm
@@ -92,7 +93,15 @@ final class Renderer {
     }
 
     /// Upload the damaged part of `frame` (everything if the texture is new).
-    func upload(_ frame: TakenFrame) {
+    func upload(_ frame: TakenFrame, lease: Scanout.Lease? = nil) {
+        if let lease, let direct = lease.buffer.sharedTexture, direct.device.registryID == device.registryID {
+            displayedLease = lease
+            texture = direct
+            textureGeneration = -1
+            return
+        }
+        let wasDirect = displayedLease != nil
+        displayedLease = nil
         let b = frame.buffer
         var full = frame.damage == nil
         if texture == nil || textureGeneration != frame.generation
@@ -116,7 +125,12 @@ final class Renderer {
             return
         }
         // Don't overwrite texels a previous command buffer may still be sampling.
-        lastCommandBuffer?.waitUntilCompleted()
+        if !wasDirect, let previous = lastCommandBuffer {
+            let perf = PerfStats.shared
+            perf?.stage("Previous GPU wait", frame: frame.flushedAt)
+            previous.waitUntilCompleted()
+            perf?.stage("Previous GPU ready", frame: frame.flushedAt)
+        }
         let src = b.ptr.advanced(by: rect.y0 * b.stride + rect.x0 * 4)
         texture.replace(region: MTLRegionMake2D(rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0),
                         mipmapLevel: 0, withBytes: src, bytesPerRow: b.stride)
@@ -126,11 +140,15 @@ final class Renderer {
     func submitCapture(_ encode: (MTLCommandBuffer) -> Void) {
         guard let cb = queue.makeCommandBuffer() else { return }
         encode(cb)
+        if let lease = displayedLease {
+            cb.addCompletedHandler { _ in withExtendedLifetime(lease) {} }
+        }
         cb.commit()
         lastCommandBuffer = cb
     }
 
     func dropTexture() {
+        displayedLease = nil
         texture = nil
         textureGeneration = -1
         releaseScaler()
@@ -232,6 +250,7 @@ final class Renderer {
     func draw(to layer: CAMetalLayer, flushedAt: CFTimeInterval = 0) {
         let perf = flushedAt > 0 ? PerfStats.shared : nil
         let t0 = perf != nil ? CACurrentMediaTime() : 0
+        perf?.stage("Request drawable", frame: flushedAt)
         guard layer.drawableSize.width >= 1, layer.drawableSize.height >= 1,
               let drawable = layer.nextDrawable(),
               let cb = queue.makeCommandBuffer() else { return }
@@ -247,7 +266,11 @@ final class Renderer {
         }
         if let perf {
             perf.waitedForDrawable(ms: (CACurrentMediaTime() - t0) * 1000)
-            cb.addCompletedHandler { _ in perf.rendered(flushedAt: flushedAt) }
+            perf.stage("Acquired drawable", frame: flushedAt)
+            cb.addCompletedHandler { done in
+                perf.stage("GPU completion", frame: flushedAt)
+                if done.status == .completed { perf.rendered(flushedAt: flushedAt) }
+            }
         }
         encode(into: drawable.texture, commandBuffer: cb)
         if let capture = captureNextDraw, !layer.framebufferOnly {
@@ -265,7 +288,11 @@ final class Renderer {
                 }
             }
         }
+        if flushedAt > 0 { FrameMeter.observe(cb, drawable: drawable) }
         cb.present(drawable)
+        if let lease = displayedLease {
+            cb.addCompletedHandler { _ in withExtendedLifetime(lease) {} }
+        }
         cb.commit()
         lastCommandBuffer = cb
     }

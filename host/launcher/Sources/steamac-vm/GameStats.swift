@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import Foundation
 import IOKit
 import QuartzCore
@@ -10,7 +11,7 @@ import os
 ///
 /// GameSessionTracker (VM process, main thread) turns the guest agent's game lifecycle
 /// (`game-start` / `game-mem` / `game-proton` / `game-gfx` / `game-exit`, games.rs), its focus lines
-/// and the guest's scanout flushes (FrameMeter) into one GameSessionReport per game run: how long
+/// and active layer presentation samples (FrameMeter) into one GameSessionReport per game run: how long
 /// it ran and had focus, whether a window ever appeared, frame rate, memory peaks, the graphics
 /// configuration and the Mac's chip and memory. GameStatsStore keeps every report on this Mac
 /// (Settings > Games lists them, with the player's optional rating and a per-game sharing switch) and, only while
@@ -93,7 +94,14 @@ struct GameSessionReport: Codable, Equatable {
         var low1: Double
         var hitchesPerMin: Double
 
-        enum CodingKeys: String, CodingKey { case avg, p50, low1, hitchesPerMin = "hitches_per_min" }
+        var timingSource: String?
+        var p50Ms: Double?
+        var p95Ms: Double?
+        var p99Ms: Double?
+        var longStallMs: Double?
+        var longStalls: Int?
+
+        enum CodingKeys: String, CodingKey { case avg, p50, low1, timingSource = "timing_source", p50Ms = "p50_ms", p95Ms = "p95_ms", p99Ms = "p99_ms", longStallMs = "long_stall_ms", longStalls = "long_stalls", hitchesPerMin = "hitches_per_min" }
     }
 
     struct Memory: Codable, Equatable {
@@ -162,8 +170,7 @@ struct GameRatingReport: Encodable {
 
 // MARK: - frame meter
 
-/// Guest scanout flush intervals while a game has focus: 0.25 ms buckets up to 1 s (longer gaps
-/// are loading screens, menus without redraws or pauses and are left out).
+/// Active-layer intervals use 0.25 ms buckets up to one second, with longer gaps counted separately.
 struct FrameHistogram: Equatable {
     static let bucketMs = 0.25
     static let buckets = 4000
@@ -177,7 +184,16 @@ struct FrameHistogram: Equatable {
     private(set) var sumMs = 0.0
     private(set) var hitches = 0
 
+    var paths = Set<String>()
+    private(set) var longStalls = 0
+    private(set) var longStallMs = 0.0
+
     mutating func add(ms: Double) {
+        if ms.isFinite && ms > 1000 {
+            longStalls += 1
+            longStallMs += ms
+            return
+        }
         guard ms >= 0, ms <= Double(FrameHistogram.buckets) * FrameHistogram.bucketMs else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         counts[min(FrameHistogram.buckets - 1, Int(ms / FrameHistogram.bucketMs))] += 1
@@ -187,6 +203,9 @@ struct FrameHistogram: Equatable {
     }
 
     mutating func merge(_ other: FrameHistogram) {
+        paths.formUnion(other.paths)
+        longStalls += other.longStalls
+        longStallMs += other.longStallMs
         guard other.intervals > 0 else { return }
         if counts.isEmpty { counts = [UInt32](repeating: 0, count: FrameHistogram.buckets) }
         for i in 0..<FrameHistogram.buckets where other.counts[i] > 0 { counts[i] += other.counts[i] }
@@ -207,43 +226,92 @@ struct FrameHistogram: Equatable {
         return (Double(FrameHistogram.buckets) - 0.5) * FrameHistogram.bucketMs
     }
 
+    static func selfCheck() -> [String] {
+        var run = FrameHistogram()
+        for _ in 0..<99 { run.add(ms: 16.7) }
+        run.add(ms: 60)
+        var gaps = FrameHistogram()
+        gaps.add(ms: 1400)
+        run.merge(gaps)
+        guard run.intervals == 100, run.hitches == 1, run.longStalls == 1,
+              let fps = run.fps, fps.longStalls == 1, fps.longStallMs == 1400, fps.p99Ms == 16.6 else {
+            return ["frame histogram: percentile, hitch or long-gap accounting failed"]
+        }
+        return []
+    }
+
     var fps: GameSessionReport.FPS? {
         guard intervals >= FrameHistogram.minIntervals, sumMs > 0 else { return nil }
         func r(_ v: Double) -> Double { (v * 10).rounded() / 10 }
         return GameSessionReport.FPS(avg: r(Double(intervals) * 1000 / sumMs), p50: r(1000 / percentile(50)),
-                                     low1: r(1000 / percentile(99)), hitchesPerMin: r(Double(hitches) * 60_000 / sumMs))
+                                     low1: r(1000 / percentile(99)), hitchesPerMin: r(Double(hitches) * 60_000 / sumMs),
+                                     timingSource: (paths.count == 1 ? paths.first! : "mixed") + "-" + FrameMeter.sourceName,
+                                     p50Ms: r(percentile(50)), p95Ms: r(percentile(95)), p99Ms: r(percentile(99)),
+                                     longStallMs: r(longStallMs), longStalls: longStalls)
     }
 }
 
-/// Counts guest flushes of scanout 0 (libkrun present_frame, GPU worker thread) while a game is
-/// active (GameSessionTracker). Off: one relaxed atomic load per flush.
-final class FrameMeter: @unchecked Sendable {
+/// Registered by name so the optional wmtr executor can submit the same observations as the window.
+@objc(SteamacFrameMeter)
+final class FrameMeter: NSObject, @unchecked Sendable {
     static let shared = FrameMeter()
     private static let active = Atomic<Bool>(false)
-
+    // macOS 15 frequently supplies zero for drawable.presentedTime.
+    static let usePresentation = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    static var sourceName: String { usePresentation ? "drawable-presented" : "command-completed" }
     private var lock = os_unfair_lock()
+    private weak var layer: CAMetalLayer?
+    private var path = "scanout"
+    private var generation: UInt64 = 0
     private var histogram = FrameHistogram()
     private var last: CFTimeInterval = 0
 
-    /// GPU worker thread: the guest flushed scanout 0.
-    static func flushed() {
-        guard active.load(ordering: .relaxed) else { return }
-        shared.record(CACurrentMediaTime())
+    func select(_ newLayer: CAMetalLayer, path newPath: String = "scanout") {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard layer !== newLayer else { return }
+        layer = newLayer
+        path = newPath
+        generation &+= 1
+        last = 0
     }
 
-    private func record(_ now: CFTimeInterval) {
+    @objc(observeBuffer:drawable:)
+    static func observe(_ cb: MTLCommandBuffer, drawable: CAMetalDrawable) {
+        guard active.load(ordering: .relaxed) else { return }
+        let meter = shared
+        os_unfair_lock_lock(&meter.lock)
+        let selected = meter.layer === drawable.layer
+        let epoch = meter.generation
+        os_unfair_lock_unlock(&meter.lock)
+        guard selected else { return }
+        if usePresentation {
+            drawable.addPresentedHandler { meter.record($0.presentedTime, epoch: epoch) }
+        } else {
+            cb.addCompletedHandler { done in
+                if done.status == .completed { meter.record(CACurrentMediaTime(), epoch: epoch) }
+            }
+        }
+    }
+
+    private func record(_ now: CFTimeInterval, epoch: UInt64) {
         os_unfair_lock_lock(&lock)
-        if last > 0 { histogram.add(ms: (now - last) * 1000) }
+        defer { os_unfair_lock_unlock(&lock) }
+        guard epoch == generation, now > last, Self.active.load(ordering: .relaxed) else { return }
+        if last > 0 {
+            histogram.paths.insert(path)
+            histogram.add(ms: (now - last) * 1000)
+        }
         last = now
-        os_unfair_lock_unlock(&lock)
     }
 
     /// Main thread: start / stop counting; returns what was counted since the last call (the
     /// interval across a stop and the next start is never counted).
     func set(active on: Bool) -> FrameHistogram {
-        FrameMeter.active.store(on, ordering: .relaxed)
         os_unfair_lock_lock(&lock)
+        FrameMeter.active.store(on, ordering: .relaxed)
         defer { os_unfair_lock_unlock(&lock) }
+        generation &+= 1
         let taken = histogram
         histogram = FrameHistogram()
         last = 0
@@ -318,7 +386,7 @@ final class GameSessionTracker {
         let previousEvent = progress.onGameEvent
         progress.onGameEvent = { [weak self] e in previousEvent?(e); self?.event(e) }
         let previousShutdown = progress.onShutdown
-        progress.onShutdown = { [weak self] reboot in previousShutdown?(reboot); self?.endAll(.shutdown) }
+        progress.onShutdown = { [weak self] reboot in self?.endAll(.shutdown); self?.store.persistBeforeShutdown(); previousShutdown?(reboot) }
         let previousReady = progress.onReady
         progress.onReady = { [weak self] in previousReady?(); self?.store.flush() }
     }

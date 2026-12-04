@@ -1,6 +1,11 @@
 # Shared by build-aarch64.sh and build-x86.sh (bash). Source tree: /src/mesa (read-only);
 # backported fixes: /patches (guest/mesa/patches, applied to a copy for both builds).
 
+NINJA_JOBS=()
+if [[ -n ${JOBS:-} ]]; then
+    NINJA_JOBS=(-j "$JOBS")
+fi
+
 # Venus-only Mesa: no GL/EGL/GBM (built separately below), no LLVM,
 # X11 + Wayland WSI. xlib-lease off to keep NEEDED in line with the image's Turnip
 # (libX11-xcb only, no libX11/libXrandr).
@@ -45,7 +50,7 @@ build_venus() {
     rm -rf "$builddir" "$destdir"
     mesa_source
     meson setup "$builddir" /tmp/mesa-patched "${MESA_OPTS[@]}" --libdir="$libdir" "$@"
-    ninja -C "$builddir"
+    ninja "${NINJA_JOBS[@]}" -C "$builddir"
     DESTDIR="$destdir" meson install -C "$builddir" --strip --no-rebuild --tags runtime
 }
 
@@ -101,7 +106,7 @@ build_gl() {
     mesa_source
     rm -rf "$builddir" "$destdir"
     meson setup "$builddir" /tmp/mesa-patched "${GL_OPTS[@]}" --libdir="$libdir" "$@"
-    ninja -C "$builddir"
+    ninja "${NINJA_JOBS[@]}" -C "$builddir"
     DESTDIR="$destdir" meson install -C "$builddir" --strip --no-rebuild
 }
 

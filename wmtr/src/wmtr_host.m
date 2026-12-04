@@ -87,6 +87,18 @@ wmtr_stream_capture_set(wmtr_stream_capture_callback callback, void *userdata) {
   pthread_mutex_unlock(&stream_capture_lock);
 }
 
+@protocol SteamacFrameObserver
++ (void)observeBuffer:(id<MTLCommandBuffer>)cb drawable:(id<CAMetalDrawable>)drawable;
+@end
+
+static void observe_game_frame(id<MTLCommandBuffer> cb, id drawable) {
+  static Class observer;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ observer = NSClassFromString(@"SteamacFrameMeter"); });
+  if (observer && [drawable respondsToSelector:@selector(layer)])
+    [(Class<SteamacFrameObserver>)observer observeBuffer:cb drawable:drawable];
+}
+
 static void stream_capture_present(id<MTLCommandBuffer> cb, id drawable) {
   if (!atomic_load_explicit(&stream_capture_active, memory_order_relaxed)) return;
   pthread_mutex_lock(&stream_capture_lock);
@@ -971,6 +983,7 @@ host_call(struct wmtr_host *h, uint16_t call, uint8_t *params, const struct wmtr
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)((struct unixcall_generic_obj_obj_noret *)params)->handle;
     if (frames_out()) frame_record_on_completion(cb); /* record when the frame is done */
     layer_policy_on_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
+    observe_game_frame(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
     stream_capture_present(cb, (id)((struct unixcall_generic_obj_obj_noret *)params)->arg);
     double duration = call == 48 ? ((struct unixcall_generic_obj_obj_double_noret *)params)->arg1 : 0;
     trace_drawable_present((id)((struct unixcall_generic_obj_obj_noret *)params)->arg, duration);

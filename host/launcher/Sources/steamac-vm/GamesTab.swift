@@ -48,6 +48,9 @@ struct GamesTab: View {
                     ForEach(games) { game in
                         VStack(alignment: .leading, spacing: 10) {
                             GameStatsRow(game: game, store: store, sharingOn: settings.shareGameStats)
+                            if game.sessions.contains(where: { $0.report.fps?.timingSource != nil }) {
+                                GameTimingHistory(sessions: game.sessions)
+                            }
                             GameProfileRow(appid: game.appid, recommendations: recommendations)
                         }
                         .padding(.vertical, 6)
@@ -215,5 +218,53 @@ private struct GameStatsRow: View {
         }
         parts.append(LauncherSettings.VulkanDriver(rawValue: r.vm.driver)?.name ?? r.vm.driver)
         return String(localized: "Last session: \(parts.joined(separator: " · "))")
+    }
+}
+
+/// Group only runs explicitly marked by the tester with the same scene, cap and cache state.
+private struct GameTimingHistory: View {
+    let sessions: [GameStatsStore.StoredSession]
+
+    private struct Group: Hashable {
+        var scenario: String
+        var configuration: String
+        var source: String
+    }
+
+    private var summaries: [String] {
+        var groups: [Group: [GameSessionReport.FPS]] = [:]
+        for run in sessions {
+            let r = run.report
+            guard let scenario = run.comparison, !scenario.isEmpty,
+                  let fps = r.fps, fps.p99Ms != nil, let source = fps.timingSource,
+                  !source.hasPrefix("mixed-"), let gfx = r.gfx, let size = r.res, let hz = r.vm.hz else { continue }
+            let config = [r.mac.chip, r.mac.macos, r.launcher, r.proton ?? "?", r.vm.steamos ?? "?",
+                          "\(r.vm.cpus ?? 0) vCPU", "\(r.vm.memMiB ?? 0) MiB", size, "\(hz) Hz",
+                          r.vm.driver, gfx, r.env ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+            groups[Group(scenario: scenario, configuration: config, source: source), default: []].append(fps)
+        }
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+        }
+        return groups.map { key, runs in
+            let latency = median(runs.compactMap(\.p99Ms))
+            let hitches = median(runs.map(\.hitchesPerMin))
+            return "\(key.scenario) · \(key.configuration) · \(key.source) · "
+                + String(format: "%d runs · p99 %.1f ms · %.1f hitches/min", runs.count, latency, hitches)
+        }.sorted()
+    }
+
+    var body: some View {
+        DisclosureGroup("Frame pacing history") {
+            ForEach(summaries, id: \.self) { Text(verbatim: $0).font(.caption) }
+            ForEach(sessions) { run in
+                if let fps = run.report.fps, let p99 = fps.p99Ms, let source = fps.timingSource {
+                    Text(verbatim: "\(run.ended.formatted()) · \(run.report.gfx ?? "?") · \(run.report.vm.driver) · "
+                         + String(format: "p99 %.1f ms · %.1f hitches/min · %d gaps >1 s · ", p99, fps.hitchesPerMin, fps.longStalls ?? 0) + source)
+                        .font(.caption)
+                }
+            }
+        }
     }
 }

@@ -1,11 +1,17 @@
 import CKrun
 import Foundation
+import Metal
+import QuartzCore
 import os
 
 /// One CPU frame buffer handed to libkrun's GPU thread (filled by rutabaga transfer_read).
 /// Immutable geometry; the consumer keeps a strong reference while reading so a
 /// reconfigure on the GPU thread never frees memory that is still being uploaded.
 final class FrameBuffer {
+    private static let device: MTLDevice? =
+        ProcessInfo.processInfo.environment["STEAMAC_DIRECT_SCANOUT"] == "1" ? MTLCreateSystemDefaultDevice() : nil
+    let sharedTexture: MTLTexture?
+    private let backing: MTLBuffer?
     let ptr: UnsafeMutableRawPointer
     let size: Int
     let width: Int
@@ -19,11 +25,26 @@ final class FrameBuffer {
         self.stride = width * 4
         self.format = format
         self.size = stride * height
+        let (pf, swizzle) = Renderer.textureLayout(for: format)
+        if let device = Self.device, size > 0, size <= device.maxBufferLength,
+           stride % device.minimumLinearTextureAlignment(for: pf) == 0,
+           let buffer = device.makeBuffer(length: size, options: .storageModeShared) {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: width, height: height, mipmapped: false)
+            td.usage = .shaderRead
+            td.storageMode = .shared
+            td.swizzle = swizzle
+            sharedTexture = buffer.makeTexture(descriptor: td, offset: 0, bytesPerRow: stride)
+            backing = buffer
+            ptr = buffer.contents()
+            return
+        }
+        backing = nil
+        sharedTexture = nil
         ptr = UnsafeMutableRawPointer.allocate(byteCount: max(size, 1), alignment: 16384)
         ptr.initializeMemory(as: UInt8.self, repeating: 0, count: max(size, 1))
     }
 
-    deinit { ptr.deallocate() }
+    deinit { if backing == nil { ptr.deallocate() } }
 }
 
 /// Pixel formats libkrun can hand us (virtio-gpu format numbers; names are byte order in memory).
@@ -77,6 +98,7 @@ struct DamageRect {
 /// A frame taken by the consumer (main thread). `damage == nil` means "upload everything".
 struct TakenFrame {
     let buffer: FrameBuffer
+    let flushedAt: CFTimeInterval
     let damage: DamageRect?
     let generation: Int
 }
@@ -87,6 +109,30 @@ final class Scanout {
     let id: UInt32
     private var lock = os_unfair_lock()
     private var buffers: [FrameBuffer] = []
+    private var flushedAt: CFTimeInterval = 0
+    private var leased = Set<ObjectIdentifier>()
+
+    final class Lease {
+        let buffer: FrameBuffer
+        private let retire: () -> Void
+        init(buffer: FrameBuffer, retire: @escaping () -> Void) {
+            self.buffer = buffer
+            self.retire = retire
+        }
+        deinit { retire() }
+    }
+
+    func lease(_ frame: TakenFrame) -> Lease? {
+        locked {
+            let key = ObjectIdentifier(frame.buffer)
+            guard frame.generation == generation, frame.buffer.sharedTexture != nil,
+                  leased.count < 3, leased.insert(key).inserted else { return nil }
+            return Lease(buffer: frame.buffer) { [weak self] in
+                self?.locked { _ = self?.leased.remove(key) }
+            }
+        }
+    }
+
     private var writing: Int?
     private var ready: Int?
     private var displaying: Int?
@@ -139,9 +185,16 @@ final class Scanout {
     func alloc() -> (Int32, UnsafeMutableRawPointer, Int)? {
         locked {
             guard !buffers.isEmpty else { return nil }
-            for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented {
+            for i in 0..<buffers.count where i != ready && i != displaying && i != lastPresented && !leased.contains(ObjectIdentifier(buffers[i])) {
                 writing = i
                 return (Int32(i), buffers[i].ptr, buffers[i].size)
+            }
+            // Three producer slots plus at most three retained GPU readers.
+            if buffers.count < Self.bufferCount + leased.count, let first = buffers.first {
+                let buffer = FrameBuffer(width: first.width, height: first.height, format: first.format)
+                writing = buffers.count
+                buffers.append(buffer)
+                return (Int32(buffers.count - 1), buffer.ptr, buffer.size)
             }
             return nil
         }
@@ -152,6 +205,8 @@ final class Scanout {
         locked {
             guard let w = writing, w == Int(frameId) else { return false }
             writing = nil
+            flushedAt = CACurrentMediaTime()
+            PerfStats.shared?.stage("Flush published", frame: flushedAt)
             ready = w
             lastPresented = w
             presented &+= 1
@@ -172,7 +227,7 @@ final class Scanout {
             let d: DamageRect? = fullDamage ? nil : damage
             damage = nil
             fullDamage = false
-            return TakenFrame(buffer: buffers[r], damage: d, generation: generation)
+            return TakenFrame(buffer: buffers[r], flushedAt: flushedAt, damage: d, generation: generation)
         }
     }
 
@@ -330,7 +385,6 @@ final class DisplayBackend {
         guard s.present(frameId: Int32(bitPattern: frameId), rect: damage) else { return KRUN_DISPLAY_ERR_INVALID_PARAM }
         if id == 0 {
             PerfStats.shared?.framePresented()
-            FrameMeter.flushed()
         }
         sink?.framePresented(s)
         return 0

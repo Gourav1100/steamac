@@ -134,3 +134,18 @@ On Steam start, profile launch words override `steam-title-defaults`' built-in e
 profile `env`, Dragon's Dogma 2 retains its Venus-feature-gated default. Ownership is unchanged:
 a later user edit in Steam wins; replacing or removing steamac-owned words does not accumulate
 old assignments, and removal restores the previous launch options.
+
+### Comparing frame pacing across supported Macs
+
+Open Settings → Games → Frame pacing history after playing. p99 is the frame interval that 99% of measured intervals fit within. The meter observes the selected game layer. On macOS 15 it uses command-buffer completion because drawable presentation timestamps are frequently unavailable. On newer systems a missing presentation timestamp yields no observation. Focus and layer transitions reset the interval. Gaps longer than one second are counted separately. Older records lack a timing source and are excluded from the new comparison.
+
+For paired tests, launch the app executable with `STEAMAC_COMPARISON` set to a short description of the save, route, in-game render resolution, FPS cap and cache state. This label is stored locally. Sessions with the same label and observed configuration are grouped in the history, with a median across runs. Keep streaming settings, power mode and display refresh fixed for each comparison. Run at least five alternating 90-second warm trials per build. Measure cold launch to first playable frame separately with disposable caches. Use each Mac's Automatic vCPU and memory settings as the baseline.
+
+| Experiment | Host environment variable | Comparison |
+|---|---|---|
+| Direct standard scanout | `STEAMAC_DIRECT_SCANOUT=1` | Compare with the variable unset. Test Retina, resize, capture and all pixel layouts. An unsupported stride, format or allocation falls back to the upload path. |
+| KosmicKrisp speculative concurrency | `MESA_KK_BACKGROUND_BUDGET` | An integer from 1 to 64 limits simultaneous background compiles across guest devices. Compare the existing default against half and one quarter of the observed worker count, rounded up. Foreground first-use compilation bypasses this budget. |
+| KosmicKrisp worker priority | `MESA_KK_BACKGROUND_UTILITY=1` | Compare at the same budget. Check cold loading time and whether a draw waits on a worker already compiling a shader. |
+| DXMT executor polling | `WMTR_HOST_SPIN_US` | Compare 25, 50 and 100 microseconds under the same workload. Use `WMTR_CALLSTATS` for short captures of executor sleeps and guest kicks. |
+
+Cover low-memory, fanless, actively cooled and high-core-count machines. Check macOS 15 with MoltenVK and newer supported systems with each available driver. Record actual refresh, thermal/power state and active backend. Compare warm p99, hitches/min, missed refreshes, latency, memory pressure and audio underruns with each machine's own baseline.

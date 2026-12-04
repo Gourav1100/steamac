@@ -1,0 +1,74 @@
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 227392a..2d3c15a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -38,6 +38,8 @@
+ #include "vk_pipeline.h"
+ 
+ #include <inttypes.h>
++#include <dispatch/dispatch.h>
++#include <pthread/qos.h>
+ 
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+@@ -2613,10 +2615,31 @@ kk_compile_program(struct kk_device *dev, struct kk_shader *s,
+  * for the worker compiling it; its destruction leaves it to that worker.
+  * The pool shares the Metal compiler (safe to use concurrently) and the
+  * device's tables of compiled Metal objects (kk_metal_caches_init). */
++/* Optional process-wide budget for speculative work across VkDevices.
++ * The first-use path never acquires a permit. */
++static pthread_once_t budget_once = PTHREAD_ONCE_INIT;
++static dispatch_semaphore_t background_budget;
++
++static void
++kk_init_background_budget(void)
++{
++   const char *value = getenv("MESA_KK_BACKGROUND_BUDGET");
++   if (!value)
++      return;
++   char *end;
++   long count = strtol(value, &end, 10);
++   if (end != value && *end == 0 && count >= 1 && count <= 64)
++      background_budget = dispatch_semaphore_create(count);
++}
++
+ static int
+ kk_compile_worker(void *data)
+ {
+    struct kk_device *dev = data;
++   pthread_once(&budget_once, kk_init_background_budget);
++   const char *utility = getenv("MESA_KK_BACKGROUND_UTILITY");
++   if (utility && strcmp(utility, "1") == 0)
++      pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+ 
+    mtx_lock(&dev->compile_mtx);
+    for (;;) {
+@@ -2625,6 +2648,18 @@ kk_compile_worker(void *data)
+       if (dev->compile_head == NULL)
+          break;
+ 
++      if (background_budget) {
++         /* Leave queued programs claimable while waiting. Another worker or
++          * a first-use caller can drain this device's queue in the meantime. */
++         mtx_unlock(&dev->compile_mtx);
++         dispatch_semaphore_wait(background_budget, DISPATCH_TIME_FOREVER);
++         mtx_lock(&dev->compile_mtx);
++         if (!dev->compile_head) {
++            dispatch_semaphore_signal(background_budget);
++            continue;
++         }
++      }
++
+       struct kk_shader *s = dev->compile_head;
+       dev->compile_head = s->compile_next;
+       if (dev->compile_head == NULL)
+@@ -2641,6 +2676,9 @@ kk_compile_worker(void *data)
+                              : kk_compile_program(dev, s,
+                                                   dev->mtl_compiler_handle);
+ 
++      if (background_budget)
++         dispatch_semaphore_signal(background_budget);
++
+       mtx_lock(&dev->compile_mtx);
+       s->compile_result = result;
+       s->compile_done = true;

@@ -62,11 +62,15 @@ final class Presenter: DisplaySink {
         os_unfair_lock_unlock(&lock)
         guard let f = scanout.take() else { return }
         let perf = PerfStats.shared
-        let flushedAt = perf?.frameTaken() ?? 0
+        perf?.frameTaken()
+        let flushedAt = f.flushedAt
         let t0 = perf != nil ? CACurrentMediaTime() : 0
-        renderer.upload(f)
-        onStreamFrame?()
+        perf?.stage("Mailbox take", frame: flushedAt)
+        renderer.upload(f, lease: scanout.lease(f))
         if let perf { perf.uploaded(ms: (CACurrentMediaTime() - t0) * 1000) }
+        perf?.stage("Upload complete", frame: flushedAt)
+        onStreamFrame?()
+        perf?.stage("Capture submitted", frame: flushedAt)
         scanout.release(f)
         framesShown &+= 1
         view?.redraw(flushedAt: flushedAt)
@@ -190,6 +194,7 @@ final class VMView: NSView {
         self.renderer = renderer
         self.contentPixelSize = contentPixelSize
         super.init(frame: frame)
+        FrameMeter.shared.select(metalLayer)
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = Renderer.layerFormat
         metalLayer.framebufferOnly = true
@@ -416,6 +421,8 @@ final class VMView: NSView {
             Self.applyGameLayers(visible: gameLayersVisible, in: metalLayer)
             updateStreamLayers()
             Self.applyHUD(metalHUD, gameVisible: gameLayersVisible, main: metalLayer, mainAttached: hudAttached)
+            let selected = gameLayersVisible ? (activeGameLayer ?? metalLayer) : metalLayer
+            FrameMeter.shared.select(selected, path: selected === metalLayer ? "scanout" : "wmtr")
             let tracking = gameLayersVisible && activeGameLayer != nil
             if cursorTracking != tracking {
                 cursorTracking = tracking

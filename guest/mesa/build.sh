@@ -15,8 +15,13 @@
 # Usage: guest/mesa/build.sh [--clean] [step...]
 #   steps: fetch aarch64 x86 verify   (default: all, in that order)
 #   --clean  drop the cached source volume and all outputs first
-# Env overrides: ROOTFS_IMG (stock SteamOS rootfs image, btrfs).
+# Env overrides: ROOTFS_IMG (stock SteamOS rootfs image, btrfs), JOBS (Ninja job limit).
 set -euo pipefail
+
+if [[ -n ${JOBS:-} && ! $JOBS =~ ^[1-9][0-9]*$ ]]; then
+    echo "JOBS must be a positive integer" >&2
+    exit 64
+fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -78,6 +83,7 @@ for step in "${steps[@]}"; do
         rm -f "$OUT"/usr/lib/libgallium-*.so "$OUT"/usr/lib/libGLX_mesa.so* "$OUT"/usr/lib/libEGL_mesa.so* \
             "$OUT"/usr/lib/libgbm.so*
         docker run --rm --platform linux/arm64 \
+            -e JOBS \
             -v "$SRC_VOLUME:/src:ro" -v "$HERE/patches:/patches:ro" -v "$HERE/container:/scripts:ro" \
             -v "$OUT:/out" -v "$WORK:/work" \
             "$AARCH64_IMAGE" bash /scripts/build-aarch64.sh > "$WORK/build-aarch64.log" 2>&1 \
@@ -90,6 +96,7 @@ for step in "${steps[@]}"; do
         [[ $fetched == 1 ]] || fetch_sources
         rm -rf "$OUT/usr/share/guestos" "$OUT/usr/lib/steamac"
         docker run --rm --platform linux/amd64 \
+            -e JOBS \
             -e STEAMOS_X86_MIRROR -e STEAMOS_X86_BRANCH -e FEX_PROVIDER -e HOLO_KEYRING_PKG -e HOLO_KEYRING_SHA256 \
             -v "$SRC_VOLUME:/src:ro" -v "$HERE/patches:/patches:ro" -v "$HERE/container:/scripts:ro" \
             -v "$OUT:/out" -v "$WORK:/work" \

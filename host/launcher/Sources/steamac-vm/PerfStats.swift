@@ -25,13 +25,20 @@ final class PerfStats {
     /// The collector while stats are on (hot paths: one relaxed atomic load when off).
     static var shared: PerfStats? { enabled.load(ordering: .relaxed) ? instance : nil }
 
+    private let trace = OSLog(subsystem: "es.fxgam.steamac", category: "Frame pacing")
+
+    /// Instruments can export these events independently of the five-second summaries.
+    /// The same flush timestamp identifies the producer slot and each subsequent consumer.
+    func stage(_ name: StaticString, frame: CFTimeInterval) {
+        os_signpost(.event, log: trace, name: name, signpostID: OSSignpostID(frame.bitPattern))
+    }
+
     static let period: TimeInterval = 5
 
     private var lock = os_unfair_lock()
     private var flushTimes: [CFTimeInterval] = []
     private var copyMs: [Double] = []
     private var allocAt: CFTimeInterval = 0
-    private var lastFlushAt: CFTimeInterval = 0
     private var shownTimes: [CFTimeInterval] = []
     private var refreshesPerFrame: [Int: Int] = [:]
     private var latencyMs: [Double] = []
@@ -118,17 +125,11 @@ final class PerfStats {
             flushTimes.append(now)
             if allocAt > 0 { copyMs.append((now - allocAt) * 1000) }
             allocAt = 0
-            lastFlushAt = now
         }
     }
 
     // Main thread.
-    /// The flush time of the frame the presenter just took (the latest flush).
-    func frameTaken() -> CFTimeInterval {
-        var t: CFTimeInterval = 0
-        locked { taken += 1; t = lastFlushAt }
-        return t
-    }
+    func frameTaken() { locked { taken += 1 } }
 
     func uploaded(ms: Double) { locked { uploadMs.append(ms) } }
     func waitedForDrawable(ms: Double) { locked { drawableWaitMs.append(ms) } }
